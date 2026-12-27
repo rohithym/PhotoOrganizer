@@ -119,7 +119,7 @@ object MediaScanner {
         }
     }
 
-    fun scanPhotos(context: Context): List<MediaItem> {
+    fun scanPhotosFast(context: Context, onBatch: (List<MediaItem>) -> Unit): Int {
         val cr = context.contentResolver
         val collection = if (Build.VERSION.SDK_INT >= 29) {
             MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL)
@@ -128,7 +128,7 @@ object MediaScanner {
         }
         val pathCol = if (Build.VERSION.SDK_INT >= 29)
             MediaStore.Images.Media.RELATIVE_PATH else MediaStore.Images.Media.DATA
-        val projection = arrayOf(
+        val projection = mutableListOf(
             MediaStore.Images.Media._ID,
             MediaStore.Images.Media.DISPLAY_NAME,
             MediaStore.Images.Media.MIME_TYPE,
@@ -137,8 +137,21 @@ object MediaScanner {
             MediaStore.Images.Media.SIZE,
             pathCol
         )
-        val out = ArrayList<MediaItem>()
-        cr.query(collection, projection, null, null, "${MediaStore.Images.Media.DATE_ADDED} DESC")?.use { c ->
+        if (Build.VERSION.SDK_INT >= 29) {
+            projection.add(MediaStore.Images.Media.IS_PENDING)
+        }
+        val selection = if (Build.VERSION.SDK_INT >= 29)
+            "${MediaStore.Images.Media.IS_PENDING}=0" else null
+
+        var total = 0
+        val batch = ArrayList<MediaItem>(100)
+        cr.query(
+            collection,
+            projection.toTypedArray(),
+            selection,
+            null,
+            "${MediaStore.Images.Media.DATE_ADDED} DESC"
+        )?.use { c ->
             val idI = c.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
             val nameI = c.getColumnIndexOrThrow(MediaStore.Images.Media.DISPLAY_NAME)
             val mimeI = c.getColumnIndexOrThrow(MediaStore.Images.Media.MIME_TYPE)
@@ -147,45 +160,69 @@ object MediaScanner {
             val sizeI = c.getColumnIndexOrThrow(MediaStore.Images.Media.SIZE)
             val pathI = c.getColumnIndex(pathCol)
             while (c.moveToNext()) {
-                val id = c.getLong(idI)
-                val uri = ContentUris.withAppendedId(collection, id)
-                val name = c.getString(nameI)
-                val mime = c.getString(mimeI) ?: "image/jpeg"
-                val size = c.getLong(sizeI)
-                val path = if (pathI >= 0) c.getString(pathI) else null
-                val dateTaken = c.getLong(takenI).takeIf { it > 0L }
-                val dateAddedRaw = c.getLong(addedI).takeIf { it > 0L }
-                val dateAdded = dateAddedRaw?.let { if (it < 10_000_000_000L) it * 1000 else it }
-                val (exifTime, lat, lon) = readExif(cr, uri)
-                val takenAt = exifTime ?: dateTaken ?: dateAdded
-                val hash = try { streamHash(cr, uri, size) } catch (_: Exception) { null }
-                var phash: String? = null
                 try {
-                    loadSampled(cr, uri, 64)?.let { bmp ->
-                        phash = dHash(bmp)
-                        bmp.recycle()
+                    val id = c.getLong(idI)
+                    val uri = ContentUris.withAppendedId(collection, id)
+                    val name = c.getString(nameI)
+                    val mime = c.getString(mimeI) ?: "image/jpeg"
+                    val size = c.getLong(sizeI)
+                    val path = if (pathI >= 0) c.getString(pathI) else null
+                    val dateTaken = c.getLong(takenI).takeIf { it > 0L }
+                    val dateAddedRaw = c.getLong(addedI).takeIf { it > 0L }
+                    val dateAdded = dateAddedRaw?.let { if (it < 10_000_000_000L) it * 1000 else it }
+                    batch.add(
+                        MediaItem(
+                            uri = uri.toString(),
+                            path = path,
+                            name = name,
+                            mime = mime,
+                            size = size,
+                            takenAt = dateTaken ?: dateAdded,
+                            lat = null,
+                            lon = null,
+                            source = detectSource(path, name),
+                            type = MediaType.PHOTO,
+                            fileHash = null,
+                            phash = null,
+                            tripId = null
+                        )
+                    )
+                    if (batch.size >= 100) {
+                        total += batch.size
+                        onBatch(ArrayList(batch))
+                        batch.clear()
                     }
                 } catch (_: Exception) { }
-                out.add(
-                    MediaItem(
-                        uri = uri.toString(),
-                        path = path,
-                        name = name,
-                        mime = mime,
-                        size = size,
-                        takenAt = takenAt,
-                        lat = lat,
-                        lon = lon,
-                        source = detectSource(path, name),
-                        type = MediaType.PHOTO,
-                        fileHash = hash,
-                        phash = phash,
-                        tripId = null
-                    )
-                )
             }
         }
-        return out
+        if (batch.isNotEmpty()) {
+            total += batch.size
+            onBatch(batch)
+        }
+        return total
+    }
+
+    fun enrichPhoto(context: Context, item: MediaItem): MediaItem {
+        val cr = context.contentResolver
+        val uri = Uri.parse(item.uri)
+        val (exifTime, lat, lon) = try { readExif(cr, uri) } catch (_: Exception) {
+            Triple(null, null, null)
+        }
+        val hash = try { streamHash(cr, uri, item.size) } catch (_: Exception) { item.fileHash }
+        var phash = item.phash
+        try {
+            loadSampled(cr, uri, 64)?.let { bmp ->
+                phash = dHash(bmp)
+                bmp.recycle()
+            }
+        } catch (_: Exception) { }
+        return item.copy(
+            takenAt = exifTime ?: item.takenAt,
+            lat = lat ?: item.lat,
+            lon = lon ?: item.lon,
+            fileHash = hash,
+            phash = phash
+        )
     }
 
     fun scanDocs(context: Context): List<MediaItem> {
@@ -200,41 +237,43 @@ object MediaScanner {
             MediaStore.Files.FileColumns.SIZE,
             MediaStore.Files.FileColumns.DATA
         )
-        cr.query(collection, projection, null, null, null)?.use { c ->
-            val idI = c.getColumnIndexOrThrow(MediaStore.Files.FileColumns._ID)
-            val nameI = c.getColumnIndexOrThrow(MediaStore.Files.FileColumns.DISPLAY_NAME)
-            val mimeI = c.getColumnIndexOrThrow(MediaStore.Files.FileColumns.MIME_TYPE)
-            val addedI = c.getColumnIndexOrThrow(MediaStore.Files.FileColumns.DATE_ADDED)
-            val sizeI = c.getColumnIndexOrThrow(MediaStore.Files.FileColumns.SIZE)
-            val dataI = c.getColumnIndex(MediaStore.Files.FileColumns.DATA)
-            while (c.moveToNext()) {
-                val name = c.getString(nameI) ?: continue
-                val mime = c.getString(mimeI) ?: ""
-                val ext = name.substringAfterLast('.', "").lowercase(Locale.US)
-                val isDoc = ext in docExt || mime.startsWith("application/")
-                if (!isDoc) continue
-                if (mime.startsWith("image/") || mime.startsWith("video/") || mime.startsWith("audio/")) continue
-                val id = c.getLong(idI)
-                val uri = ContentUris.withAppendedId(collection, id)
-                val added = c.getLong(addedI).let { if (it < 10_000_000_000L) it * 1000 else it }
-                val path = if (dataI >= 0) c.getString(dataI) else null
-                found[uri.toString()] = MediaItem(
-                    uri = uri.toString(),
-                    path = path,
-                    name = name,
-                    mime = mime.ifBlank { mimeForExt(ext) },
-                    size = c.getLong(sizeI),
-                    takenAt = added,
-                    lat = null,
-                    lon = null,
-                    source = detectSource(path, name),
-                    type = MediaType.DOC,
-                    fileHash = null,
-                    phash = null,
-                    tripId = null
-                )
+        try {
+            cr.query(collection, projection, null, null, null)?.use { c ->
+                val idI = c.getColumnIndexOrThrow(MediaStore.Files.FileColumns._ID)
+                val nameI = c.getColumnIndexOrThrow(MediaStore.Files.FileColumns.DISPLAY_NAME)
+                val mimeI = c.getColumnIndexOrThrow(MediaStore.Files.FileColumns.MIME_TYPE)
+                val addedI = c.getColumnIndexOrThrow(MediaStore.Files.FileColumns.DATE_ADDED)
+                val sizeI = c.getColumnIndexOrThrow(MediaStore.Files.FileColumns.SIZE)
+                val dataI = c.getColumnIndex(MediaStore.Files.FileColumns.DATA)
+                while (c.moveToNext()) {
+                    val name = c.getString(nameI) ?: continue
+                    val mime = c.getString(mimeI) ?: ""
+                    val ext = name.substringAfterLast('.', "").lowercase(Locale.US)
+                    val isDoc = ext in docExt || mime.startsWith("application/")
+                    if (!isDoc) continue
+                    if (mime.startsWith("image/") || mime.startsWith("video/") || mime.startsWith("audio/")) continue
+                    val id = c.getLong(idI)
+                    val uri = ContentUris.withAppendedId(collection, id)
+                    val added = c.getLong(addedI).let { if (it < 10_000_000_000L) it * 1000 else it }
+                    val path = if (dataI >= 0) c.getString(dataI) else null
+                    found[uri.toString()] = MediaItem(
+                        uri = uri.toString(),
+                        path = path,
+                        name = name,
+                        mime = mime.ifBlank { mimeForExt(ext) },
+                        size = c.getLong(sizeI),
+                        takenAt = added,
+                        lat = null,
+                        lon = null,
+                        source = detectSource(path, name),
+                        type = MediaType.DOC,
+                        fileHash = null,
+                        phash = null,
+                        tripId = null
+                    )
+                }
             }
-        }
+        } catch (_: Exception) { }
 
         listOf(
             File("/storage/emulated/0/WhatsApp/Media/WhatsApp Documents"),
