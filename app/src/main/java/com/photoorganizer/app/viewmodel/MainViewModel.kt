@@ -4,22 +4,20 @@ import android.app.Application
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
-import androidx.work.ExistingWorkPolicy
-import androidx.work.OneTimeWorkRequestBuilder
-import androidx.work.WorkManager
 import com.photoorganizer.app.PhotoOrganizerApp
 import com.photoorganizer.app.data.DuplicateGroup
 import com.photoorganizer.app.data.FaceProfile
 import com.photoorganizer.app.data.KeepState
 import com.photoorganizer.app.data.MediaItem
 import com.photoorganizer.app.data.MediaType
+import com.photoorganizer.app.data.ScanState
 import com.photoorganizer.app.data.Source
 import com.photoorganizer.app.data.TripAlbum
 import com.photoorganizer.app.scan.DuplicateGrouper
 import com.photoorganizer.app.scan.FaceIndexer
 import com.photoorganizer.app.scan.MediaScanner
-import com.photoorganizer.app.work.FullScanWorker
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.map
@@ -32,6 +30,7 @@ import java.util.Locale
 
 class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val dao = (app as PhotoOrganizerApp).db.dao()
+    private var scanJob: Job? = null
 
     val items: StateFlow<List<MediaItem>> = dao.observeAll()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
@@ -65,11 +64,60 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     fun startScan() {
-        WorkManager.getInstance(getApplication()).enqueueUniqueWork(
-            "full_scan",
-            ExistingWorkPolicy.KEEP,
-            OneTimeWorkRequestBuilder<FullScanWorker>().build()
-        )
+        if (scanJob?.isActive == true) return
+        scanJob = viewModelScope.launch(Dispatchers.IO) {
+            val ctx = getApplication<Application>()
+            try {
+                dao.upsertScan(ScanState(1, true, 0, 0, "Listing photos"))
+                val count = MediaScanner.scanPhotosFast(ctx) { batch ->
+                    kotlinx.coroutines.runBlocking { dao.upsertAll(batch) }
+                }
+                dao.upsertScan(ScanState(1, true, count, count, "Found $count photos. Grouping trips"))
+
+                val all = dao.allPhotos()
+                val clustered = MediaScanner.clusterTrips(all)
+                clustered.chunked(200).forEach { dao.upsertAll(it) }
+
+                dao.upsertScan(ScanState(1, true, count, count, "Scanning documents"))
+                val docs = MediaScanner.scanDocs(ctx)
+                if (docs.isNotEmpty()) dao.upsertAll(docs)
+
+                dao.upsertScan(ScanState(1, true, 0, count, "Indexing details for dupes"))
+                val photos = dao.allPhotos()
+                photos.forEachIndexed { i, item ->
+                    if (!scanJob!!.isActive) return@launch
+                    try {
+                        dao.update(MediaScanner.enrichPhoto(ctx, item))
+                    } catch (_: Exception) { }
+                    if (i % 25 == 0) {
+                        dao.upsertScan(
+                            ScanState(1, true, i + 1, photos.size, "Details ${i + 1} / ${photos.size}")
+                        )
+                    }
+                }
+
+                val profile = dao.faceProfile()
+                if (profile != null) {
+                    val again = dao.allPhotos()
+                    again.forEachIndexed { i, item ->
+                        if (item.source == Source.SCREENSHOT) return@forEachIndexed
+                        val hits = FaceIndexer.extract(ctx, Uri.parse(item.uri))
+                        if (hits.isEmpty()) return@forEachIndexed
+                        val (ok, score) = FaceIndexer.matches(profile, hits)
+                        if (ok) dao.update(item.copy(hasMyFace = true, faceScore = score))
+                        if (i % 40 == 0) {
+                            dao.upsertScan(ScanState(1, true, i, again.size, "Matching face"))
+                        }
+                    }
+                }
+
+                val clustered2 = MediaScanner.clusterTrips(dao.allPhotos() + docs)
+                clustered2.chunked(200).forEach { dao.upsertAll(it) }
+                dao.upsertScan(ScanState(1, false, count, count, "Done: $count photos"))
+            } catch (e: Exception) {
+                dao.upsertScan(ScanState(1, false, 0, 1, "Failed: ${e.message}"))
+            }
+        }
     }
 
     fun enroll(uris: List<Uri>) {
