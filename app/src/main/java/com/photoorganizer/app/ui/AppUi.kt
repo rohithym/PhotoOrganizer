@@ -238,10 +238,16 @@ fun AppRoot(vm: MainViewModel) {
                     )
                 }
                 tab == 0 -> {
-                    if (items.none { it.type == MediaType.PHOTO }) {
-                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                            Button(onClick = { vm.startScan() }) { Text("Scan photos") }
-                        }
+    val photos = items.filter { it.type == MediaType.PHOTO }
+    if (photos.isEmpty()) {
+        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Text(scan?.message ?: "No photos yet")
+                Button(onClick = { vm.startScan() }, modifier = Modifier.padding(top = 12.dp)) {
+                    Text(if (scan?.running == true) "Scanning…" else "Scan photos")
+                }
+            }
+        }
                     } else {
                         LazyColumn(contentPadding = PaddingValues(12.dp)) {
                             items(trips, key = { it.tripId }) { album ->
